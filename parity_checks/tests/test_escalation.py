@@ -185,19 +185,24 @@ def test_escalate_exception_is_caught():
     assert "aborted" in r["comment"]
 
 
-def test_a_stochastic_diff_on_a_non_finite_mean_says_so():
-    """Issue #2304: one point of 100 where bngsim's mean is NaN and the
-    reference's is finite fails the verdict outright, though the other 99 agree
-    and 0.99 meets ENSEMBLE_PASS_FRAC; the comment names it, or the row would
-    read as agreement at 99% of points. Oracle: the count, 1 point. Control: the
-    reference against itself passes with no such sentence."""
+def test_a_stochastic_comment_names_the_points_that_disagree_on_a_non_finite_mean():
+    """Issue #2304: a point where bngsim's mean is NaN and the reference's is
+    finite counts as one point outside tolerance, and the comment names such
+    points, or a row could read as agreement at 99% of points with nothing said
+    of a NaN. Oracle: the count, by hand, in 100 points that otherwise agree. One
+    such point: 0.99, which meets ENSEMBLE_PASS_FRAC, so a PASS. Two: 0.98, a
+    DIFF. Control: the reference against itself, with no such sentence."""
     t = np.arange(10, dtype=float)
     names = [f"Obs{i}" for i in range(10)]
     ones = np.ones((5, 10, 10))
     bn, leg = (t, ones.copy(), names), (t, ones.copy(), names)
     bn[1][:, 4, 2] = np.nan
     status, value, comment, _, _ = bsr._compare_stoch(bn, leg)
-    assert status == "diff" and value == pytest.approx(0.99)
+    assert status == "pass" and value == pytest.approx(0.99)
     assert "1 point(s) disagree on a non-finite mean" in comment
+    bn[1][:, 5, 2] = np.nan
+    status, value, comment, _, _ = bsr._compare_stoch(bn, leg)
+    assert status == "diff" and value == pytest.approx(0.98)
+    assert "2 point(s) disagree on a non-finite mean" in comment
     status, _, comment, _, _ = bsr._compare_stoch(leg, leg)
     assert status == "pass" and "non-finite" not in comment

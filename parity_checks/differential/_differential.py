@@ -2147,7 +2147,7 @@ def _furthest_apart(mean_a, mean_b, names, differ) -> str:
 
 
 def _nonfinite_note(v: dict) -> str:
-    """The cells an ensemble verdict failed on outright for disagreeing on a
+    """The cells an ensemble verdict counted as failing for disagreeing on a
     non-finite mean (issue #2304), for a note that otherwise gives only the
     fraction of cells within K standard errors."""
     n = v.get("n_nonfinite_diff", 0)

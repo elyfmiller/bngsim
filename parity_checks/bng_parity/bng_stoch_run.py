@@ -19,8 +19,7 @@ worker: build the shared artifact, run both engines' N-replicate ensembles
 ``_core.differ.ensemble_verdict`` (a per-cell K-sigma frac-pass test on the
 ensemble means). Failure is attributed per-engine, exactly as in the ODE track:
 
-  * both ensembles agree (frac_pass >= PASS_FRAC, no non-finite
-    disagreement)                                -> PASS
+  * both ensembles agree (frac_pass >= PASS_FRAC) -> PASS
   * both ran, disagree                            -> DIFF
   * bngsim raised, legacy ran                      -> EXCEPTION (actionable bngsim bug)
   * bngsim ran, legacy raised                      -> REFERENCE_FAILED (no oracle)
@@ -568,8 +567,7 @@ def _compare_stoch(bn, leg) -> tuple[str, float, str, str, float]:
     two ensembles on the shared observable names, reduce each to per-cell
     ``(mean, sem)`` (:func:`_core.oracles.ensemble_stats`), and apply
     ``ensemble_verdict`` (K-sigma frac-pass). metric = ``ensemble_frac_pass`` (higher
-    is better; PASS iff >= ENSEMBLE_PASS_FRAC and no cell disagrees on a non-finite
-    mean, issue #2304), the realized oracle the bng_parity
+    is better; PASS iff >= ENSEMBLE_PASS_FRAC), the realized oracle the bng_parity
     correctness suite also records.
     """
     bn_t, bn_v, bn_n = bn
@@ -595,8 +593,8 @@ def _compare_stoch(bn, leg) -> tuple[str, float, str, str, float]:
     )
     if v["n_nonfinite_diff"]:
         comment += (
-            f" {v['n_nonfinite_diff']} point(s) disagree on a non-finite mean, which fails "
-            "the verdict outright (issue #2304)."
+            f" {v['n_nonfinite_diff']} point(s) disagree on a non-finite mean, each "
+            "counted as a point outside tolerance (issue #2304)."
         )
     return status, float(v["frac_pass"]), comment, metric, tol
 
@@ -1962,8 +1960,7 @@ def main() -> int:
             "preserving so a larger N sharpens precision without flagging tinier diffs) test "
             "on the difference of means with a "
             "relative-agreement escape hatch and a near-zero skip; PASS iff "
-            f">= {differ.ENSEMBLE_PASS_FRAC} of cells pass and none disagrees on a "
-            "non-finite mean. metric=ensemble_frac_pass. "
+            f">= {differ.ENSEMBLE_PASS_FRAC} of cells pass. metric=ensemble_frac_pass. "
             "Failure is attributed per-engine: bngsim raised + legacy ran -> EXCEPTION "
             "(actionable bngsim bug); bngsim ran + legacy raised -> REFERENCE_FAILED "
             "(non-scoring); a clean validate_for_ssa refusal -> UNSUPPORTED; "

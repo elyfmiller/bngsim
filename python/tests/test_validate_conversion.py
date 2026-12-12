@@ -547,3 +547,109 @@ def test_cli_missing_file_exit_two(capsys: pytest.CaptureFixture) -> None:
     rc = validate_main(["/no/such/model.net"])
     assert rc == 2
     assert "no such file" in capsys.readouterr().err
+
+
+# Issue #2304, from the pre-merge review: validate_conversion end to end on a
+# conversion whose source and reload blow up alike.
+_MATHML_2304 = 'xmlns="http://www.w3.org/1998/Math/MathML"'
+_TIME_2304 = (
+    '<csymbol encoding="text" definitionURL="http://www.sbml.org/sbml/symbols/time">t</csymbol>'
+)
+_STEP_2304 = f"<apply><floor/><apply><divide/>{_TIME_2304}<cn>5</cn></apply></apply>"
+_SBML_2304 = f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" level="3" version="1">
+ <model id="late_start">
+  <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
+  <listOfSpecies>
+   <species id="X" compartment="c" initialAmount="5" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+   <species id="P" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+   <species id="Inv" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+   <species id="Lg" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+  </listOfSpecies>
+  <listOfParameters><parameter id="k" value="0.3" constant="true"/></listOfParameters>
+  <listOfRules>
+   <assignmentRule variable="Inv"><math {_MATHML_2304}>
+    <apply><divide/><cn>1</cn>{_STEP_2304}</apply>
+   </math></assignmentRule>
+   <assignmentRule variable="Lg"><math {_MATHML_2304}>
+    <apply><ln/>{_STEP_2304}</apply>
+   </math></assignmentRule>
+  </listOfRules>
+  <listOfReactions>
+   <reaction id="deg" reversible="false" fast="false">
+    <listOfReactants>
+     <speciesReference species="X" stoichiometry="1" constant="true"/>
+    </listOfReactants>
+    <listOfProducts>
+     <speciesReference species="P" stoichiometry="1" constant="true"/>
+    </listOfProducts>
+    <kineticLaw><math {_MATHML_2304}>
+     <apply><times/><ci>k</ci><ci>X</ci></apply>
+    </math></kineticLaw>
+   </reaction>
+  </listOfReactions>
+ </model>
+</sbml>
+"""
+
+
+def test_a_lossless_conversion_passes_l3_where_source_and_reload_blow_up_alike(tmp_path) -> None:
+    """``validate_conversion`` end to end, SBML to .net, on real trajectories.
+
+    X decays to P; Inv = 1 / floor(t / 5) and Lg = ln(floor(t / 5)) are species
+    under assignment rules. floor(t / 5) is 0 for t < 5, 1 on [5, 10) and 2 at
+    t = 10, so on the grid 0, 1, ..., 10 Inv is +inf in rows 0-4, 1 in rows 5-9
+    and 0.5 in row 10, and Lg is -inf, 0 and ln 2: significant columns (peak 1
+    and ln 2 beside a file peak of 5) with five infinite cells each.
+
+    Oracle, independent of the verdict: (a) those analytic values, checked on
+    the source run; (b) the conversion is lossless here, which the test
+    establishes itself by simulating the source and the written .net and
+    comparing them cell by cell: the same NaN / +inf / -inf pattern and every
+    finite cell within 1e-9 relative. A validator must then report L3 as passed.
+
+    Before #2304 L3 failed with "10 species·time cell(s) diverge ... max rel
+    |Δ| = inf": the 10 cells that are the same infinity on both sides.
+    """
+    src = tmp_path / "late_start.xml"
+    src.write_text(_SBML_2304)
+    out_dir = tmp_path / "converted"
+
+    with np.errstate(all="ignore"):
+        report = validate_conversion(src, t_span=(0.0, 10.0), n_points=11, out_dir=out_dir)
+    l3 = report.level("L3")
+    assert l3 is not None and l3.ran
+
+    def run(path):
+        model = bngsim.Model.load(str(path))
+        result = bngsim.Simulator(model, method="ode").run(t_span=(0.0, 10.0), n_points=11)
+        names = list(result.species_names)
+        return np.asarray(result.species, dtype=float), names
+
+    a, names = run(src)
+    inv, lg = names.index("Inv"), names.index("Lg")
+    # (a) the analytic values of the two rule species
+    assert np.all(np.isposinf(a[:5, inv])) and np.all(np.isneginf(a[:5, lg]))
+    np.testing.assert_allclose(a[5:10, inv], 1.0, rtol=1e-12)
+    np.testing.assert_allclose(a[10, inv], 0.5, rtol=1e-12)
+    np.testing.assert_allclose(a[5:10, lg], 0.0, atol=1e-12)
+    np.testing.assert_allclose(a[10, lg], np.log(2.0), rtol=1e-12)
+    x = names.index("X")
+    np.testing.assert_allclose(a[:, x], 5.0 * np.exp(-0.3 * np.arange(11.0)), rtol=1e-5)
+
+    # (b) the conversion is lossless, established without the verdict
+    nets = sorted(out_dir.glob("*.net"))
+    assert len(nets) == 1, nets
+    b, names_b = run(nets[0])
+    assert b.shape == a.shape and names_b == names
+    for test in (np.isnan, np.isposinf, np.isneginf):
+        assert np.array_equal(test(a), test(b))
+    fin = np.isfinite(a)
+    np.testing.assert_allclose(b[fin], a[fin], rtol=1e-9, atol=1e-12)
+
+    assert l3.status == "pass", l3.detail
+    assert l3.metrics["n_fail"] == 0 and l3.metrics["n_cells"] == 44

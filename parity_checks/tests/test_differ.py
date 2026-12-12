@@ -38,8 +38,8 @@ ensemble_verdict
   * a near-zero cell is skipped (counts as a pass)
   * one-side-NaN mean fails, both-NaN passes
   * a non-finite mean (issue #2304): the same blow-up on both sides passes its
-    cell, any other fails the verdict outright, and an infinite mean does not
-    set the scale the finite cells are read against
+    cell, any other fails its cell, and an infinite mean does not set the
+    scale the finite cells are read against
   * the frac_pass>=0.99 gate is exact at the boundary (parametrized)
   * a shape mismatch raises
 """
@@ -1028,21 +1028,27 @@ _ONE_SIDED = [(_NAN, 100.0), (100.0, _NAN), (_INF, 100.0), (100.0, -_INF)]
 
 
 @pytest.mark.parametrize("va, vb", _ONE_SIDED + _TWO_SIDED, ids=_ids(_ONE_SIDED + _TWO_SIDED))
-def test_one_nonfinite_disagreement_fails_the_ensemble_outright(va, vb):
-    """100 cells that agree exactly but for one non-finite disagreement: 99 of
-    100 pass, which meets ENSEMBLE_PASS_FRAC (0.99), and the verdict fails anyway.
-    Oracle: the fingerprint rule; a blow-up one engine has and the other does
-    not is no sampling outlier for the pass fraction to absorb. Before #2304
-    every one of these passed: NaN on one side as 99 of 100, and each with an
-    infinity through a scale of inf."""
+def test_one_nonfinite_disagreement_fails_its_cell_as_any_failing_cell_does(va, vb):
+    """Cells that agree exactly but for one non-finite disagreement. Oracle: the
+    count, by hand; the disagreement is one failing cell and nothing else fails.
+    In 100 cells 99 pass, which meets ENSEMBLE_PASS_FRAC (0.99): the verdict
+    passes, since a quantity non-finite in some replicates makes a one-sided
+    non-finite mean a sampling event. In the first 50 cells 49 pass (0.98) and
+    the verdict fails. Before #2304 a case with an infinity and no NaN passed
+    both files, the infinite cell too, against a scale of inf; a case with a NaN
+    had these verdicts and counts."""
     m, s, _ = _hundred_means()
     a, b = m.copy(), m.copy()
     a[9, 9], b[9, 9] = va, vb
     v = _ens(a, s, b, s)
-    assert not v["passed"]
+    assert v["passed"]
     assert (v["n_pass"], v["n_cells"], v["n_nonfinite_diff"]) == (99, 100, 1)
-    assert v["frac_pass"] >= differ.ENSEMBLE_PASS_FRAC  # the fraction alone would pass
     assert v["max_z"] == np.inf and v["max_abs_mean_diff"] == np.inf
+    a, b, s = m[:5].copy(), m[:5].copy(), s[:5]
+    a[4, 9], b[4, 9] = va, vb
+    v = _ens(a, s, b, s)
+    assert not v["passed"]
+    assert (v["n_pass"], v["n_cells"], v["n_nonfinite_diff"]) == (49, 50, 1)
 
 
 def test_the_same_nonfinite_mean_on_both_sides_passes_its_cell():
@@ -1097,3 +1103,253 @@ def test_a_replicate_that_blows_up_is_decided_on_its_mean_not_its_standard_error
     v = _ens(mean_n, sem_n, mean_n, sem_n)
     assert v["passed"] and (v["n_pass"], v["n_cells"]) == (4, 4)
     assert v["max_z"] == 0.0
+
+
+# --------------------------------------------------------------------------- #
+# Issue #2304, from the pre-merge review: only the pair decides a non-finite  #
+# cell, in each verdict and each runner, and real engines blow up alike.      #
+# --------------------------------------------------------------------------- #
+_PAIR_VALUES = {"fin": None, "nan": float("nan"), "inf": float("inf"), "-inf": float("-inf")}
+_ALL_PAIRS = [(x, y) for x in _PAIR_VALUES for y in _PAIR_VALUES]
+
+
+def _ieee_agree(x, y) -> bool:
+    """The oracle: IEEE 754 by hand, one pair of scalars at a time, with nothing
+    from ``differ``. ``None`` is "leave the finite value both sides share". Two
+    engines agree on a cell iff both left it finite (the files are identical
+    there), both are NaN, or both are the infinity of one sign."""
+    import math
+
+    if x is None or y is None:
+        return x is None and y is None
+    if math.isnan(x) or math.isnan(y):
+        return math.isnan(x) and math.isnan(y)
+    return x == y
+
+
+def _pool_and_species(pool, x, y, col_wide):
+    """A pool beside a species rising to 99.3 over 11 points, identical on both
+    sides; then the species' last cell (or its whole column) set per side."""
+    t = np.linspace(0.0, 1.0, 11)
+    ref = np.column_stack([np.full(11, pool), 1e2 * (1.0 - np.exp(-5.0 * t))])
+    a, b = ref.copy(), ref.copy()
+    where = (slice(None), 1) if col_wide else (-1, 1)
+    if x is not None:
+        a[where] = x
+    if y is not None:
+        b[where] = y
+    return a, b
+
+
+@pytest.mark.parametrize("xn, yn", _ALL_PAIRS, ids=[f"{x}/{y}" for x, y in _ALL_PAIRS])
+@pytest.mark.parametrize("pool", [1e3, 1e6], ids=["significant", "under-the-floor"])
+@pytest.mark.parametrize("col_wide", [False, True], ids=["one-cell", "whole-column"])
+def test_only_the_pair_decides_a_nonfinite_cell_under_every_forgiveness(xn, yn, pool, col_wide):
+    """Two files identical except for one cell (or one column) of one species,
+    set to each of the 16 pairs of {left finite, NaN, inf, -inf}. Oracle:
+    ``_ieee_agree``. Identical files agree, so the verdict passes exactly when the
+    pair agrees, whatever else is asked of it: every cell in ``forgive_mask``, an
+    ``atol`` so large the movement gate exempts every finite difference, the
+    species under the significance floor (pool 1e6), the column non-finite
+    throughout, and the sides swapped. Before #2304 the 6 two-sided pairs passed
+    in all of these."""
+    x, y = _PAIR_VALUES[xn], _PAIR_VALUES[yn]
+    a, b = _pool_and_species(pool, x, y, col_wide)
+    everything = np.ones(a.shape, dtype=bool)
+    with np.errstate(all="ignore"):
+        got = {
+            "plain": differ.deterministic_verdict(a, b)["passed"],
+            "forgive-all": differ.deterministic_verdict(a, b, forgive_mask=everything)["passed"],
+            "atol-1e30": differ.deterministic_verdict(a, b, atol=1e30)["passed"],
+            "both": differ.deterministic_verdict(a, b, forgive_mask=everything, atol=1e30)[
+                "passed"
+            ],
+            "swapped": differ.deterministic_verdict(b, a)["passed"],
+        }
+    assert got == dict.fromkeys(got, _ieee_agree(x, y))
+
+
+@pytest.mark.parametrize("xn, yn", _ALL_PAIRS, ids=[f"{x}/{y}" for x, y in _ALL_PAIRS])
+@pytest.mark.parametrize("sem", ["0.1", "nan-where-the-mean-is", "inf-everywhere", "zero"])
+def test_only_the_pair_decides_a_nonfinite_mean_in_a_file_of_400_cells(xn, yn, sem):
+    """Means 1 to 400 in a 40 by 10 file, identical on both sides, one mean set
+    per side. Oracle: ``_ieee_agree``; the other 399 cells are identical and pass
+    on their own, so the pair's cell alone decides whether 400 or 399 pass, and
+    it is a non-finite disagreement iff the pair disagrees. The standard errors
+    do not decide it: 0.1 throughout, NaN where the mean is non-finite, inf
+    throughout (every threshold inf), or 0 (identical cells pass on the relative
+    hatch). One failing cell in 400 meets ENSEMBLE_PASS_FRAC, so every case
+    passes. Before #2304 an infinite mean on either side made all 400 pass."""
+    x, y = _PAIR_VALUES[xn], _PAIR_VALUES[yn]
+    m = np.arange(1.0, 401.0).reshape(40, 10)
+    a, b = m.copy(), m.copy()
+    if x is not None:
+        a[17, 4] = x
+    if y is not None:
+        b[17, 4] = y
+
+    def sems(mean):
+        if sem == "0.1":
+            return np.full_like(mean, 0.1)
+        if sem == "nan-where-the-mean-is":
+            return np.where(np.isfinite(mean), 0.1, np.nan)
+        if sem == "inf-everywhere":
+            return np.full_like(mean, np.inf)
+        return np.zeros_like(mean)
+
+    agree = _ieee_agree(x, y)
+    with np.errstate(all="ignore"):
+        for v in (
+            differ.ensemble_verdict(a, sems(a), b, sems(b)),
+            differ.ensemble_verdict(b, sems(b), a, sems(a)),
+        ):
+            assert v["passed"]
+            assert v["n_pass"] == (400 if agree else 399)
+            assert v["n_nonfinite_diff"] == (0 if agree else 1)
+
+
+@pytest.mark.parametrize("module", ["rr_run", "copasi_run", "bng_ode_run"])
+@pytest.mark.parametrize("pool", [1e3, 1e6])
+def test_each_ode_runner_reports_a_two_sided_nonfinite_cell_as_a_diff(module, pool, monkeypatch):
+    """Each runner's own ``_compare_ode`` on the issue's file. Oracle: the
+    runners' contract (non-finite output the engines disagree on is a DIFF) and
+    ``_ieee_agree``; the controls, the untouched file and the same blow-up on
+    both sides, pass. Before #2304 all six two-sided pairs came back "pass"
+    from all three."""
+    from pathlib import Path
+
+    here = Path(__file__).resolve().parent.parent
+    for sub in ("copasi_parity", "bng_parity"):
+        monkeypatch.syspath_prepend(str(here / sub))
+    runner = pytest.importorskip(module)
+    names = ["Pool", "S"]
+    t = np.linspace(0.0, 1.0, 11)
+    nan, inf = float("nan"), float("inf")
+
+    def status(x, y):
+        a, b = _pool_and_species(pool, x, y, False)
+        with np.errstate(all="ignore"):
+            return runner._compare_ode((t, a, names), (t, b, names), atol=1e-12)[0]
+
+    assert status(None, None) == "pass"
+    for x, y in [(inf, -inf), (-inf, inf), (nan, inf), (inf, nan), (nan, -inf), (-inf, nan)]:
+        assert status(x, y) == "diff", (x, y)
+    for same in (nan, inf, -inf):
+        assert status(same, same) == "pass", same
+
+
+_MATHML = 'xmlns="http://www.w3.org/1998/Math/MathML"'
+_DECAY_WITH_POLES = f"""<?xml version="1.0" encoding="UTF-8"?>
+<sbml xmlns="http://www.sbml.org/sbml/level3/version1/core" level="3" version="1">
+ <model id="decay_with_poles">
+  <listOfCompartments><compartment id="c" size="1" constant="true"/></listOfCompartments>
+  <listOfSpecies>
+   <species id="X" compartment="c" initialAmount="5" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+   <species id="Yinv" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+   <species id="Ylog" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+   <species id="Ynan" compartment="c" initialAmount="0" hasOnlySubstanceUnits="true"
+            boundaryCondition="false" constant="false"/>
+  </listOfSpecies>
+  <listOfParameters><parameter id="k" value="3" constant="true"/></listOfParameters>
+  <listOfRules>
+   <assignmentRule variable="Yinv"><math {_MATHML}><apply><divide/><cn>1</cn><ci>X</ci></apply></math></assignmentRule>
+   <assignmentRule variable="Ylog"><math {_MATHML}><apply><ln/><ci>X</ci></apply></math></assignmentRule>
+   <assignmentRule variable="Ynan"><math {_MATHML}><apply><divide/><ci>X</ci><ci>X</ci></apply></math></assignmentRule>
+  </listOfRules>
+  <listOfReactions>
+   <reaction id="deg" reversible="false" fast="false">
+    <listOfReactants><speciesReference species="X" stoichiometry="1" constant="true"/></listOfReactants>
+    <kineticLaw><math {_MATHML}><apply><times/><ci>k</ci><ci>X</ci></apply></math></kineticLaw>
+   </reaction>
+  </listOfReactions>
+ </model>
+</sbml>
+"""
+
+
+def test_bngsim_and_roadrunner_ssa_blow_up_alike_and_the_ensemble_verdict_agrees(tmp_path):
+    """X -> 0 at rate 3 from 5 molecules, sampled at t = 0, 5, 10 by bngsim's SSA
+    and RoadRunner's gillespie, 10 replicates each, with three species under
+    assignment rules: 1/X, ln(X) and X/X. Oracle, analytic: a molecule survives
+    to t = 5 with probability e^-15 (3e-7), so X is 0 in every replicate of both
+    engines at t = 5 and 10, where IEEE gives 1/0 = +inf, ln 0 = -inf and
+    0/0 = NaN; at t = 0, X = 5 gives 0.2, ln 5 and 1. The engines' means are
+    checked against those values first, so the pass is not a pass of two wrong
+    arrays; then all 12 cells must pass with no disagreement. Before #2304 the
+    four infinite cells failed on a difference of NaN, 8 of 12 passing."""
+    import math
+
+    pytest.importorskip("roadrunner")
+    pytest.importorskip("bngsim")
+    import _rr_common as rc
+    from _core import oracles
+
+    path = tmp_path / "decay_with_poles.xml"
+    path.write_text(_DECAY_WITH_POLES)
+    n, seed = 10, 1
+    _, bn, bn_names, *_ = rc.bn_ssa_replicates(str(path), 0.0, 10.0, 3, n, seed, rep_timeout=120)
+    _, rr, rr_names, _ = rc.rr_ssa(str(path), 0.0, 10.0, 3, n, seed)
+    order = ["X", "Yinv", "Ylog", "Ynan"]
+    with np.errstate(all="ignore"):
+        bn = np.asarray(bn, float)[:, :, [bn_names.index(s) for s in order]]
+        rr = np.asarray(rr, float)[:, :, [rr_names.index(s) for s in order]]
+        mean_bn, sem_bn = oracles.ensemble_stats(bn)
+        mean_rr, sem_rr = oracles.ensemble_stats(rr)
+    inf, nan = float("inf"), float("nan")
+    expected = np.array(
+        [[5.0, 0.2, math.log(5.0), 1.0], [0.0, inf, -inf, nan], [0.0, inf, -inf, nan]]
+    )
+    for mean in (mean_bn, mean_rr):
+        # Exact: every replicate holds the same value in each cell.
+        np.testing.assert_allclose(mean, expected, rtol=1e-12, atol=0.0, equal_nan=True)
+    with np.errstate(all="ignore"):
+        v = differ.ensemble_verdict(mean_bn, sem_bn, mean_rr, sem_rr, k=differ.ensemble_k_for(n))
+    assert v["passed"] and v["n_pass"] == v["n_cells"] == 12
+    assert v["n_nonfinite_diff"] == 0
+
+
+def _death_ensemble(rng, n):
+    """A pure death process sampled exactly, with numpy alone: 5 molecules,
+    each alive until an Exp(rate 0.3) time; X(t) is the number alive on 201
+    points over [0, 20]. Beside it a quantity defined only while X > 0 (X / X,
+    the shape of a fraction A / (A + B)): 1 while X > 0, NaN after.
+    Returns ``(n, 201, 2)``."""
+    t = np.linspace(0.0, 20.0, 201)
+    death = rng.exponential(1.0 / 0.3, size=(n, 5))
+    x = (death[:, None, :] > t[None, :, None]).sum(axis=2).astype(float)
+    return np.stack([x, np.where(x > 0, 1.0, np.nan)], axis=2)
+
+
+def test_two_samples_of_one_process_pass_where_a_quantity_is_undefined_in_some_replicates():
+    """20 pairs of ensembles of 1000 replicates each (the stochastic suites'
+    escalation ceiling), both of each pair drawn from one generator. Oracle: the
+    construction; the two ensembles of a pair sample one distribution, so at
+    least 12 of the 20 must pass (X alone, the control, passes in all 20). The
+    mean of X / X is NaN as soon as one replicate's X is 0, so near extinction
+    one ensemble's mean is NaN while the other's is not, by sampling; each such
+    cell counts as one failing cell. Failing the verdict outright on one, as the
+    first version of the #2304 fix did, passed 1 of the 20; 18 pass."""
+    import warnings
+
+    from _core import oracles
+
+    n, passed, control = 1000, 0, 0
+    k = differ.ensemble_k_for(n)
+    for s in range(20):
+        rng = np.random.default_rng([2304, n, s])
+        a, b = _death_ensemble(rng, n), _death_ensemble(rng, n)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            v = differ.ensemble_verdict(
+                *oracles.ensemble_stats(a), *oracles.ensemble_stats(b), k=k
+            )
+            c = differ.ensemble_verdict(
+                *oracles.ensemble_stats(a[..., :1]), *oracles.ensemble_stats(b[..., :1]), k=k
+            )
+        passed += bool(v["passed"])
+        control += bool(c["passed"])
+    assert control == 20
+    assert passed >= 12, f"{passed} of 20 same-distribution pairs passed"

@@ -25,7 +25,7 @@ two engines first):
                            on the difference of ensemble means with a
                            relative-agreement escape hatch and a near-zero
                            skip; pass iff at least ``ENSEMBLE_PASS_FRAC`` of
-                           cells pass and no cell is a non-finite disagreement.
+                           cells pass.
 
 Why a budget + ceilings instead of a single worst-cell ``max_rel_err``: two
 independent stiff integrators at the same tolerance legitimately disagree above
@@ -446,17 +446,18 @@ def ensemble_verdict(
     means is within ``ENSEMBLE_K`` combined standard errors OR within the
     deterministic relative tolerance (the escape hatch for cells that are
     effectively deterministic, where se collapses to 0); near-zero cells are
-    skipped. The model passes iff at least ``ENSEMBLE_PASS_FRAC`` of cells pass
-    and no cell is a non-finite disagreement.
+    skipped. The model passes iff at least ``ENSEMBLE_PASS_FRAC`` of cells pass.
 
     A cell whose mean is not finite, on one side or both, is decided before the test
     (:func:`nonfinite_cells`, issue #2304), whatever its standard errors are. The
     same blow-up on both sides (both NaN, or the same signed infinity) passes.
-    Any other such cell fails, and fails the verdict outright, as it does in
-    :func:`deterministic_verdict`: it is no sampling outlier, so
-    ``ENSEMBLE_PASS_FRAC`` does not absorb it. The scale the near-zero skip and
-    the floors use is the largest finite mean, so an infinite mean does not make
-    every finite cell read as near zero.
+    Any other such cell fails, and counts against ``ENSEMBLE_PASS_FRAC`` as any
+    failing cell does; unlike in :func:`deterministic_verdict`, it does not fail
+    the verdict outright. A quantity non-finite in some replicates (a ratio whose
+    denominator reaches 0) has a non-finite mean as soon as one replicate is, so
+    two samples of one process can disagree on such a cell. The scale the
+    near-zero skip and the floors use is the largest finite mean, so an infinite
+    mean does not make every finite cell read as near zero.
 
     Returns ``passed``, ``frac_pass``, ``max_z`` (worst per-cell z, for the
     report), ``max_abs_mean_diff``, ``n_cells``, ``n_pass`` and
@@ -506,7 +507,7 @@ def ensemble_verdict(
     z = np.where(same_blowup, 0.0, np.where(nonfinite_disagree, np.inf, z))
     max_z = float(np.nanmax(z)) if z.size else 0.0
     return {
-        "passed": frac_pass >= ENSEMBLE_PASS_FRAC and n_nonfinite_diff == 0,
+        "passed": frac_pass >= ENSEMBLE_PASS_FRAC,
         "frac_pass": frac_pass,
         "max_z": max_z,
         "k": float(k),

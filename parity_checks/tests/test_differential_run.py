@@ -132,7 +132,7 @@ def test_an_unknown_check_is_refused():
 
 
 # Issue #2304: the NF check's note names the observable furthest apart and the
-# non-finite disagreements the verdict failed on outright.
+# non-finite disagreements the verdict counted as failing cells.
 def _differ():
     sys.path.insert(0, str(_DIFF.parent))
     from _core import differ
